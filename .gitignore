@@ -1,0 +1,19 @@
+# Roblox Studio place files stay local. Script Sync versions Luau separately.
+*.rbxl
+*.rbxlx
+*.rbxl.lock
+*.rbxlx.lock
+*.rbxl.autosave
+*.rbxlx.autosave
+*.rbxl~
+*.rbxlx~
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+
+# Operating-system metadata
+.DS_Store
+Desktop.ini
+Thumbs.db

@@ -1,0 +1,17 @@
+{
+  "[luau]": {
+    "editor.defaultFormatter": "JohnnyMorganz.stylua",
+    "editor.formatOnSave": true
+  },
+  "files.associations": {
+    "*.luau": "luau"
+  },
+  "files.exclude": {
+    "**/*.rbxl.lock": true,
+    "**/*.rbxlx.lock": true
+  },
+  "search.exclude": {
+    "**/*.rbxl": true,
+    "**/*.rbxlx": true
+  }
+}
