@@ -5,6 +5,7 @@ local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 local Config = require(ReplicatedStorage.Shared.RuneCascade.Config)
 local Types = require(ReplicatedStorage.Shared.RuneCascade.Types)
+local Runes = require(script.Parent.RuneCascadeRunes)
 
 local INK = Color3.fromRGB(10, 15, 29)
 local PANEL = Color3.fromRGB(20, 29, 49)
@@ -110,7 +111,7 @@ type Fields = {
 	boardScale: UIScale,
 	displayedScore: NumberValue,
 	particles: number,
-	gestureVersion: number,
+	runes: Runes.Controller,
 	startButton: TextButton,
 	victoryButton: TextButton,
 	defeatButton: TextButton,
@@ -128,12 +129,13 @@ type Fields = {
 		origin: Vector2,
 		axis: string?,
 		crossed: boolean,
+		dragging: boolean,
 		threshold: number,
 		delta: Vector2,
 		connections: { RBXScriptConnection },
 	}?,
 	preview: { [number]: boolean },
-	settling: boolean,
+	restoring: { [number]: Tween },
 	selected: number?,
 	generation: number,
 }
@@ -303,6 +305,7 @@ local function modal(self: View, name: string, mode: string): (Frame, TextButton
 			TextColor3 = INK,
 		})
 		corner(rune, 9)
+		self.runes:attach(rune, i)
 	end
 	label(
 		content,
@@ -404,13 +407,13 @@ function UI.new(parent: PlayerGui): View
 			chips = {},
 			tweens = {},
 			preview = {},
-			settling = false,
+			restoring = {},
+			runes = Runes.new(Config.AtlasImageId),
 			values = {},
 			modalCards = {},
 			resultScores = {},
 			resultNotes = {},
 			generation = 0,
-			gestureVersion = 0,
 			particles = 0,
 		} :: any,
 		UI
@@ -592,6 +595,7 @@ function UI.new(parent: PlayerGui): View
 	end)
 	self.gui.Destroying:Connect(function()
 		self:cancel()
+		self.runes:destroy()
 		focusConnection:Disconnect()
 	end)
 	self:layout()
@@ -690,6 +694,7 @@ function UI.makeChip(self: View, cell: number, kind: number): TextButton
 		{ Rotation = 90, Color = ColorSequence.new(Color3.new(1, 1, 1), Color3.fromRGB(180, 202, 225)) }
 	)
 	node("UIScale", "Pulse", chip, { Scale = 1 })
+	self.runes:attach(chip, kind)
 	chip.InputBegan:Connect(function(input: InputObject)
 		self:beginGesture(chip:GetAttribute("Cell") :: number, input)
 	end)
@@ -740,9 +745,16 @@ function UI.restoreChip(self: View, cell: number, animated: boolean)
 	outline.Color, outline.Thickness, outline.Transparency = WHITE, if chosen then 3 else 1, if chosen then 0 else 0.72
 	local scale = chip:FindFirstChild("Pulse") :: UIScale
 	if animated then
-		self:tween(chip, 0.14, { Position = position(cell) }, Enum.EasingStyle.Back)
-		self:tween(scale, 0.14, { Scale = if chosen then 1.03 else 1 })
+		local movement = self:tween(chip, 0.09, { Position = position(cell) })
+		self.restoring[cell] = movement
+		movement.Completed:Once(function()
+			if self.restoring[cell] == movement then
+				self.restoring[cell] = nil
+			end
+		end)
+		self:tween(scale, 0.09, { Scale = if chosen then 1.03 else 1 })
 	else
+		self.restoring[cell] = nil
 		chip.Position = position(cell)
 		scale.Scale = if chosen then 1.03 else 1
 	end
@@ -750,24 +762,10 @@ end
 
 function UI.restorePreview(self: View, animated: boolean)
 	self.dragShadow.Visible = false
-	for cell in self.preview do
+	local preview = self.preview
+	self.preview = {}
+	for cell in preview do
 		self:restoreChip(cell, animated)
-	end
-	if animated then
-		self.settling = true
-		local token, version = self.generation, self.gestureVersion
-		task.delay(0.14, function()
-			if self.generation ~= token or self.gestureVersion ~= version then
-				return
-			end
-			for cell in self.preview do
-				self:restoreChip(cell, false)
-			end
-			table.clear(self.preview)
-			self.settling = false
-		end)
-	else
-		table.clear(self.preview)
 	end
 end
 
@@ -783,10 +781,11 @@ function UI.disconnectGesture(self: View)
 end
 
 function UI.cancelGesture(self: View)
-	self.gestureVersion += 1
 	self:disconnectGesture()
-	self.settling = false
 	self:restorePreview(false)
+	for cell in table.clone(self.restoring) do
+		self:restoreChip(cell, false)
+	end
 end
 
 function UI.updateGesture(self: View, point: Vector2)
@@ -794,10 +793,29 @@ function UI.updateGesture(self: View, point: Vector2)
 	if not gesture then
 		return
 	end
+	local origin, size = self.well.AbsolutePosition, self.well.AbsoluteSize
+	if point.X < origin.X or point.Y < origin.Y or point.X >= origin.X + size.X or point.Y >= origin.Y + size.Y then
+		self:endGesture(true)
+		return
+	end
 	gesture.delta = point - gesture.origin
 	local neighbor, axis, amount = UI.direction(gesture.cell, gesture.delta, gesture.axis)
 	gesture.axis = axis
 	gesture.crossed = gesture.crossed or math.abs(amount) >= gesture.threshold
+	if not gesture.dragging then
+		if math.abs(amount) < math.max(6, gesture.threshold * 0.5) then
+			return
+		end
+		gesture.dragging = true
+		local chip = self.chips[gesture.cell]
+		chip.ZIndex = 20
+		local outline = chip:FindFirstChild("Outline") :: UIStroke
+		outline.Thickness, outline.Transparency = 3, 0
+		local scale = chip:FindFirstChild("Pulse") :: UIScale
+		self:stopTweens(scale)
+		self:tween(scale, 0.08, { Scale = 1.055 })
+		self.dragShadow.Visible = true
+	end
 	for cell in self.preview do
 		if cell ~= gesture.cell and cell ~= neighbor then
 			self:restoreChip(cell, false)
@@ -813,6 +831,9 @@ function UI.updateGesture(self: View, point: Vector2)
 	chip.Position = position(gesture.cell) + offset
 	self.dragShadow.Position = chip.Position + UDim2.fromOffset(0, 4)
 	if neighbor then
+		if not self.preview[neighbor] then
+			self:restoreChip(neighbor, false)
+		end
 		self.preview[neighbor] = true
 		self.chips[neighbor].Position = position(neighbor)
 			- (if axis == "X" then UDim2.fromScale(distance * 0.2, 0) else UDim2.fromScale(0, distance * 0.2))
@@ -833,18 +854,10 @@ function UI.endGesture(self: View, cancelled: boolean)
 	end
 	local tap = not cancelled and not gesture.crossed
 	self.gui:SetAttribute("LastGesture", if tap then "Tap" else "Cancelled")
-	self.settling = true
 	self:restorePreview(true)
-	local token, gestureVersion = self.generation, self.gestureVersion
-	task.delay(0.14, function()
-		if self.generation ~= token or self.gestureVersion ~= gestureVersion then
-			return
-		end
-		self.settling = false
-		if tap and self.onCell then
-			self.onCell(gesture.cell)
-		end
-	end)
+	if tap and self.onCell then
+		self.onCell(gesture.cell)
+	end
 end
 
 function UI.beginGesture(self: View, cell: number, input: InputObject)
@@ -853,42 +866,32 @@ function UI.beginGesture(self: View, cell: number, input: InputObject)
 		return
 	end
 	local state = self.gui:GetAttribute("State")
-	if self.gesture or self.settling or not self.game.Visible or (state ~= "Idle" and state ~= "Selected") then
+	if self.gesture or not self.game.Visible or (state ~= "Idle" and state ~= "Selected") then
 		return
 	end
 	local chip = self.chips[cell]
 	if not chip then
 		return
 	end
+	self:cancelGesture()
 	local gesture = {
 		input = input,
 		cell = cell,
 		origin = Vector2.new(input.Position.X, input.Position.Y),
 		axis = nil :: string?,
 		crossed = false,
+		dragging = false,
 		delta = Vector2.zero,
 		threshold = math.max(12, self.well.AbsoluteSize.X * 0.111 * 0.24),
 		connections = {} :: { RBXScriptConnection },
 	}
-	self.gestureVersion += 1
 	self.gesture = gesture
-	self.dragShadow.Visible = true
-	self.dragShadow.Position = chip.Position + UDim2.fromOffset(0, 4)
 	self.preview[cell] = true
 	self.gui:SetAttribute("LastInputType", kind.Name)
 	self.gui:SetAttribute("GestureCell", cell)
-	self:feedback("Press")
-	chip.ZIndex = 20
-	local outline = chip:FindFirstChild("Outline") :: UIStroke
-	outline.Thickness, outline.Transparency = 3, 0
 	local scale = chip:FindFirstChild("Pulse") :: UIScale
 	self:stopTweens(scale)
-	local press = self:tween(scale, 0.04, { Scale = 0.96 })
-	press.Completed:Once(function(playback: Enum.PlaybackState)
-		if playback == Enum.PlaybackState.Completed and self.gesture == gesture and chip.Parent then
-			self:tween(scale, 0.08, { Scale = 1.08 })
-		end
-	end)
+	self:tween(scale, 0.035, { Scale = 0.985 })
 	table.insert(
 		gesture.connections,
 		UserInputService.InputChanged:Connect(function(changed: InputObject)
@@ -941,6 +944,9 @@ function UI.render(self: View, board: Types.Board)
 end
 
 function UI.setState(self: View, state: Types.State)
+	if state ~= "Idle" and state ~= "Selected" and self.gesture then
+		self:cancelGesture()
+	end
 	self.gui:SetAttribute("State", state)
 	local enabled = state == "Idle" or state == "Selected" or state == "GameOver"
 	self.blocker.Visible = not enabled or state == "GameOver"
@@ -957,6 +963,7 @@ function UI.select(self: View, cell: number?)
 		local outline = previous:FindFirstChild("Outline") :: UIStroke
 		outline.Transparency = 0.72
 		outline.Thickness = 1
+		self:stopTweens(previous:FindFirstChild("Pulse") :: UIScale)
 		self:tween(previous:FindFirstChild("Pulse") :: UIScale, 0.1, { Scale = 1 })
 	end
 	self.selected = cell
@@ -966,19 +973,9 @@ function UI.select(self: View, cell: number?)
 		local outline = chip:FindFirstChild("Outline") :: UIStroke
 		outline.Transparency = 0
 		outline.Thickness = 3
-		local token = self.generation
-		local pulse = self:tween(chip:FindFirstChild("Pulse") :: UIScale, 0.1, { Scale = 1.08 })
-		pulse.Completed:Once(function(playback: Enum.PlaybackState)
-			if
-				playback == Enum.PlaybackState.Completed
-				and self.generation == token
-				and self.selected == cell
-				and not self.gesture
-				and chip.Parent
-			then
-				self:tween(chip:FindFirstChild("Pulse") :: UIScale, 0.12, { Scale = 1.03 })
-			end
-		end)
+		local scale = chip:FindFirstChild("Pulse") :: UIScale
+		self:stopTweens(scale)
+		self:tween(scale, 0.1, { Scale = 1.03 })
 	end
 end
 
@@ -1007,6 +1004,11 @@ end
 function UI.swap(self: View, a: number, b: number): boolean
 	local token, started = self.generation, os.clock()
 	local first, second = self.chips[a], self.chips[b]
+	-- A rapid second tap may start a swap while its cosmetic return is still playing.
+	self:stopTweens(first)
+	self:stopTweens(second)
+	self:stopTweens(first:FindFirstChild("Pulse") :: UIScale)
+	self:stopTweens(second:FindFirstChild("Pulse") :: UIScale)
 	local batch = {
 		self:tween(first, Config.SwapTime, { Position = position(b) }, Enum.EasingStyle.Quint),
 		self:tween(second, Config.SwapTime, { Position = position(a) }, Enum.EasingStyle.Quint),
@@ -1194,11 +1196,7 @@ function UI.refill(self: View, spawns: { Types.Movement }): boolean
 			self:tween(chip, duration, { Position = position(spawn.to) }, Enum.EasingStyle.Back, delayTime)
 		)
 	end
-	local completed = self:await(batch, token, started, Config.RefillTime)
-	if completed then
-		self:feedback("Landing")
-	end
-	return completed
+	return self:await(batch, token, started, Config.RefillTime)
 end
 
 function UI.shuffle(self: View, board: Types.Board): boolean

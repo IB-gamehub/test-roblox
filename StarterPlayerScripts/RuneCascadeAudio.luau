@@ -6,14 +6,14 @@ local SoundService = game:GetService("SoundService")
 type Cue = { id: string, volume: number, speed: number, jitter: boolean? }
 type Voice = { sound: Sound, started: number }
 local Cues: { [string]: Cue } = {
-	Press = { id = "16480568148", volume = 0.28, speed = 1, jitter = true },
 	Button = { id = "16480568148", volume = 0.34, speed = 1.1 },
 	Swap = { id = "9120709477", volume = 0.18, speed = 1.15, jitter = true },
 	Invalid = { id = "87519554692663", volume = 0.22, speed = 1 },
 	Match3 = { id = "9116394545", volume = 0.38, speed = 1 },
 	MatchLong = { id = "9116394545", volume = 0.48, speed = 1.12 },
 	Cascade = { id = "9116394545", volume = 0.45, speed = 1 },
-	Landing = { id = "16480568148", volume = 0.15, speed = 0.85, jitter = true },
+	-- Disabled until a suitable landing sound is supplied; empty IDs allocate no voices.
+	Landing = { id = "", volume = 0.15, speed = 0.85, jitter = true },
 	Shuffle = { id = "9120709477", volume = 0.22, speed = 0.85 },
 	Win = { id = "9116394545", volume = 0.6, speed = 1.18 },
 	Lose = { id = "87519554692663", volume = 0.2, speed = 0.8 },

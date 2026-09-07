@@ -19,6 +19,10 @@ return table.freeze({
 	FallTime = 0.25,
 	RefillTime = 0.34,
 	ShuffleTime = 0.36,
+	-- Transparent 768x512 PNG: six 256x256 runes, left-to-right then top-to-bottom.
+	AtlasImageId = "",
+	AtlasCellSize = Vector2.new(256, 256),
+	AtlasColumns = 3,
 	Symbols = { "◆", "●", "▲", "★", "+", "=" },
 	Colors = {
 		Color3.fromRGB(64, 221, 242),
