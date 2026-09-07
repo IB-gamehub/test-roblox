@@ -100,12 +100,15 @@ function Round.swap(
 end
 
 function Round.duration(response: Types.Response): number
+	-- Completed handlers resume on a later frame; include their scheduling cost.
 	if not response.valid then
-		return Config.SwapTime * 2 + Config.ShakeTime
+		return Config.SwapTime * 2 + Config.ShakeTime + 5 * Config.TweenFrameAllowance + Config.RequestTimeAllowance
 	end
 	return Config.SwapTime
-		+ #response.waves * (Config.ClearTime + Config.FallTime + Config.RefillTime)
-		+ (if response.shuffled then Config.ShuffleTime else 0)
+		+ Config.TweenFrameAllowance
+		+ Config.RequestTimeAllowance
+		+ #response.waves * (Config.ClearTime + Config.FallTime + Config.RefillTime + 5 * Config.TweenFrameAllowance)
+		+ (if response.shuffled then Config.ShuffleTime + 2 * Config.TweenFrameAllowance else 0)
 end
 
 return Round

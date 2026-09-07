@@ -17,7 +17,8 @@ request.Parent = folder
 
 type Session = { round: Round.RoundData?, busyUntil: number, serial: number, lastResponse: Types.Response? }
 local sessions: { [Player]: Session } = {}
-local fixtures: { [Player]: { seed: number?, score: number?, moves: number? } } = {}
+local fixtures: { [Player]: { seed: number?, score: number?, moves: number?, scenario: string? } } = {}
+local fixtureRefills: { [Player]: () -> number } = {}
 
 local function getSession(player: Player): Session
 	local session = sessions[player]
@@ -55,10 +56,15 @@ local function handle(player: Player, action: any, roundId: any, version: any, a
 		session.serial += 1
 		local fixture = fixtures[player]
 		fixtures[player] = nil
+		fixtureRefills[player] = nil
 		local round = Round.new(session.serial, if fixture then fixture.seed else nil)
 		if fixture then
 			round.score = fixture.score or 0
 			round.moves = fixture.moves or 20
+			if RunService:IsStudio() and fixture.scenario == "Shuffle" then
+				local board, refill = require(script.Parent.RuneCascadeTests).shuffleFixture()
+				round.board, fixtureRefills[player] = board, refill
+			end
 		end
 		session.round = round
 		session.busyUntil = now + 0.25
@@ -92,7 +98,10 @@ local function handle(player: Player, action: any, roundId: any, version: any, a
 	if not Board.adjacent(a, b) then
 		return reject(session, "NotAdjacent")
 	end
-	local response = Round.swap(round, a, b)
+	local response = Round.swap(round, a, b, fixtureRefills[player])
+	if response.valid then
+		fixtureRefills[player] = nil
+	end
 	response.unlockAt = now + Round.duration(response)
 	session.busyUntil = response.unlockAt
 	session.lastResponse = response
@@ -102,6 +111,7 @@ end
 request.OnServerInvoke = handle
 Players.PlayerRemoving:Connect(function(player: Player)
 	sessions[player], fixtures[player] = nil, nil
+	fixtureRefills[player] = nil
 end)
 
 -- This local Studio-only hook never crosses the client/server boundary.

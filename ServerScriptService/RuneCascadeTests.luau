@@ -6,8 +6,25 @@ local Shared = ReplicatedStorage.Shared.RuneCascade
 local Board = require(Shared.Board)
 local Round = require(script.Parent.RuneCascadeRound)
 local Types = require(Shared.Types)
+local Config = require(Shared.Config)
 
 local Tests = {}
+
+function Tests.shuffleFixture(): (Types.Board, () -> number)
+	assert(RunService:IsStudio(), "Fixtures are only available in Studio")
+	local grid: Types.Board = {}
+	for row = 1, 8 do
+		for col = 1, 8 do
+			grid[(row - 1) * 8 + col] = (row + col - 2) % 6 + 1
+		end
+	end
+	grid[1] = 3
+	local refillIndex = 0
+	return grid, function()
+		refillIndex += 1
+		return (refillIndex - 1) % 3 + 1
+	end
+end
 
 local function same(a: Types.Board, b: Types.Board): boolean
 	if #a ~= #b then
@@ -105,13 +122,9 @@ function Tests.run(): { [string]: any }
 	stable(Board.shuffle(table.create(64, 1), Random.new(102)))
 	pass("dead board reshuffle and bounded impossible-multiset fallback")
 	local exhausted = Round.new(99, 1)
-	exhausted.board = table.clone(dead)
-	exhausted.board[1] = 3
-	local refillIndex = 0
-	local exhaustedResult = Round.swap(exhausted, 2, 10, function()
-		refillIndex += 1
-		return ({ 1, 2, 3 })[(refillIndex - 1) % 3 + 1]
-	end)
+	local fixtureBoard, fixtureRefill = Tests.shuffleFixture()
+	exhausted.board = fixtureBoard
+	local exhaustedResult = Round.swap(exhausted, 2, 10, fixtureRefill)
 	assert(exhaustedResult.shuffled and not exhaustedResult.guarded, "Dead field must trigger automatic shuffle")
 	assert(exhausted.score == 30 and exhausted.moves == 19, "Shuffle must not award points or spend moves")
 	stable(exhausted.board)
@@ -198,6 +211,14 @@ function Tests.run(): { [string]: any }
 		"Restart must reset round"
 	)
 	pass("win priority on final move, defeat and fresh restart")
+	local timed = Round.swap(Round.new(100, 45), 6, 14)
+	local expected = Config.SwapTime
+		+ Config.TweenFrameAllowance
+		+ Config.RequestTimeAllowance
+		+ 3 * (Config.ClearTime + Config.FallTime + Config.RefillTime + 5 * Config.TweenFrameAllowance)
+	assert(math.abs(Round.duration(timed) - expected) < 1e-6, "Server lock must budget all client phases")
+	assert(Round.duration(timed) >= 3.217, "Budget must include measured Studio scheduling overhead")
+	pass("animation duration includes shared phase and scheduling budgets")
 	local report = {
 		passed = passed,
 		groups = #passed,

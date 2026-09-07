@@ -2,6 +2,7 @@
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
 local Config = require(ReplicatedStorage.Shared.RuneCascade.Config)
 local Types = require(ReplicatedStorage.Shared.RuneCascade.Types)
 
@@ -81,6 +82,7 @@ end
 
 type Fields = {
 	gui: ScreenGui,
+	backgroundGui: ScreenGui,
 	root: Frame,
 	game: Frame,
 	header: Frame,
@@ -99,18 +101,39 @@ type Fields = {
 	progress: Frame,
 	restart: TextButton,
 	chips: { [number]: TextButton },
-	tweens: { [Tween]: boolean },
+	tweens: { [Tween]: Instance },
 	startScreen: Frame,
 	victoryScreen: Frame,
 	defeatScreen: Frame,
 	modalCards: { Frame },
+	dragShadow: Frame,
+	boardScale: UIScale,
+	displayedScore: NumberValue,
+	particles: number,
+	gestureVersion: number,
 	startButton: TextButton,
 	victoryButton: TextButton,
 	defeatButton: TextButton,
 	resultScores: { TextLabel },
 	resultNotes: { TextLabel },
 	onCell: ((number) -> ())?,
+	onSwipe: ((number, number) -> ())?,
 	onStart: (() -> ())?,
+	onFeedback: ((string, number?) -> ())?,
+	onToggleSound: (() -> boolean)?,
+	soundButton: TextButton,
+	gesture: {
+		input: InputObject,
+		cell: number,
+		origin: Vector2,
+		axis: string?,
+		crossed: boolean,
+		threshold: number,
+		delta: Vector2,
+		connections: { RBXScriptConnection },
+	}?,
+	preview: { [number]: boolean },
+	settling: boolean,
 	selected: number?,
 	generation: number,
 }
@@ -121,14 +144,15 @@ function UI.tween(
 	object: Instance,
 	duration: number,
 	goals: { [string]: any },
-	style: Enum.EasingStyle?
+	style: Enum.EasingStyle?,
+	delayTime: number?
 ): Tween
 	local tween = TweenService:Create(
 		object,
-		TweenInfo.new(duration, style or Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+		TweenInfo.new(duration, style or Enum.EasingStyle.Quad, Enum.EasingDirection.Out, 0, false, delayTime or 0),
 		goals
 	)
-	self.tweens[tween] = true
+	self.tweens[tween] = object
 	tween.Completed:Once(function()
 		self.tweens[tween] = nil
 	end)
@@ -136,18 +160,106 @@ function UI.tween(
 	return tween
 end
 
+function UI.stopTweens(self: View, object: Instance)
+	for tween, target in table.clone(self.tweens) do
+		if target == object then
+			tween:Cancel()
+		end
+	end
+end
+
+function UI.await(self: View, batch: { Tween }, token: number, started: number, budget: number): boolean
+	for _, tween in batch do
+		if self.generation ~= token then
+			return false
+		end
+		if tween.PlaybackState == Enum.PlaybackState.Playing or tween.PlaybackState == Enum.PlaybackState.Delayed then
+			tween.Completed:Wait()
+		end
+	end
+	local remaining = budget - (os.clock() - started)
+	if remaining > 0 and self.generation == token then
+		task.wait(remaining)
+	end
+	return self.generation == token
+end
+
 function UI.cancel(self: View)
 	self.generation += 1
-	for tween in self.tweens do
+	self:cancelGesture()
+	for tween in table.clone(self.tweens) do
 		tween:Cancel()
 	end
 	table.clear(self.tweens)
 	for _, child in self.fx:GetChildren() do
 		child:Destroy()
 	end
+	self.particles = 0
 	self.combo.TextTransparency = 1
 	self.flash.BackgroundTransparency = 1
+	self.boardScale.Scale = 1
 	self.selected = nil
+	for cell in self.chips do
+		self:restoreChip(cell, false)
+	end
+	for _, buttonObject in { self.restart, self.startButton, self.victoryButton, self.defeatButton, self.soundButton } do
+		local pressScale = buttonObject:FindFirstChild("PressScale") :: UIScale?
+		if pressScale then
+			pressScale.Scale = 1
+		end
+	end
+	for _, card in self.modalCards do
+		local entrance = card:FindFirstChild("Entrance") :: CanvasGroup?
+		if entrance then
+			entrance.GroupTransparency = 0
+			local entranceScale = entrance:FindFirstChild("EntranceScale") :: UIScale?
+			if entranceScale then
+				entranceScale.Scale = 1
+			end
+		end
+	end
+end
+
+function UI.buttonFeedback(self: View, target: TextButton)
+	local scale: UIScale = node("UIScale", "PressScale", target, { Scale = 1 })
+	target.InputBegan:Connect(function(input: InputObject)
+		if
+			target.Interactable
+			and (
+				input.UserInputType == Enum.UserInputType.Touch
+				or input.UserInputType == Enum.UserInputType.MouseButton1
+			)
+		then
+			self:tween(scale, 0.06, { Scale = 0.96 })
+		end
+	end)
+	target.InputEnded:Connect(function()
+		self:tween(scale, 0.12, { Scale = 1 }, Enum.EasingStyle.Back)
+	end)
+	target.MouseLeave:Connect(function()
+		self:tween(scale, 0.12, { Scale = 1 })
+	end)
+end
+
+function UI.feedback(self: View, event: string, multiplier: number?)
+	if self.onFeedback then
+		self.onFeedback(event, multiplier)
+	end
+end
+
+function UI.setSoundEnabled(self: View, enabled: boolean)
+	self.soundButton.Text = if enabled then "ЗВУК: ВКЛ" else "ЗВУК: ВЫКЛ"
+	self.soundButton.TextColor3 = if enabled then ACCENT else MUTED
+	self.gui:SetAttribute("SoundEnabled", enabled)
+end
+
+function UI.reveal(self: View, screen: Frame)
+	local card = screen:FindFirstChild("Card") :: Frame
+	local entrance = card:FindFirstChild("Entrance") :: CanvasGroup
+	local scale = entrance:FindFirstChild("EntranceScale") :: UIScale
+	entrance.GroupTransparency, scale.Scale = 1, 0.94
+	self:tween(entrance, 0.18, { GroupTransparency = 0 })
+	self:tween(scale, 0.18, { Scale = 1 }, Enum.EasingStyle.Back)
 end
 
 local function modal(self: View, name: string, mode: string): (Frame, TextButton)
@@ -164,18 +276,26 @@ local function modal(self: View, name: string, mode: string): (Frame, TextButton
 		Size = UDim2.fromOffset(500, 520),
 		BackgroundColor3 = PANEL,
 	})
-	corner(card, 24)
-	stroke(card, Color3.fromRGB(95, 126, 170), 1, 0.55)
+	local content: CanvasGroup = node("CanvasGroup", "Entrance", card, {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = PANEL,
+	})
+	card.BackgroundTransparency = 1
+	node("UIScale", "EntranceScale", content, { Scale = 1 })
+	corner(content, 24)
+	stroke(content, Color3.fromRGB(95, 126, 170), 1, 0.55)
 	node(
 		"UIGradient",
 		"Gradient",
-		card,
+		content,
 		{ Color = ColorSequence.new(Color3.fromRGB(255, 255, 255), Color3.fromRGB(155, 176, 210)), Rotation = 75 }
 	)
 	node("UIScale", "ResponsiveScale", card, { Scale = 1 })
 	table.insert(self.modalCards, card)
 	for i = 1, 6 do
-		local rune = label(card, "Rune" .. i, Config.Symbols[i], 22, {
+		local rune = label(content, "Rune" .. i, Config.Symbols[i], 22, {
 			Position = UDim2.fromOffset(123 + (i - 1) * 44, 26),
 			Size = UDim2.fromOffset(34, 34),
 			BackgroundTransparency = 0,
@@ -185,21 +305,21 @@ local function modal(self: View, name: string, mode: string): (Frame, TextButton
 		corner(rune, 9)
 	end
 	label(
-		card,
+		content,
 		"Eyebrow",
 		if mode == "Start" then "АРКАННАЯ ГОЛОВОЛОМКА" else "RUNE CASCADE",
 		12,
 		{ Position = UDim2.fromOffset(20, 83), Size = UDim2.fromOffset(460, 20), TextColor3 = ACCENT }
 	)
 	label(
-		card,
+		content,
 		"Title",
 		if mode == "Start" then "RUNE" elseif mode == "Won" then "ПОБЕДА" else "ЕЩЁ ОДИН",
 		50,
 		{ Position = UDim2.fromOffset(20, 110), Size = UDim2.fromOffset(460, 62), Font = Enum.Font.GothamBlack }
 	)
 	label(
-		card,
+		content,
 		"TitleSecond",
 		if mode == "Start"
 			then "CASCADE"
@@ -215,24 +335,24 @@ local function modal(self: View, name: string, mode: string): (Frame, TextButton
 	)
 	if mode == "Start" then
 		label(
-			card,
+			content,
 			"Description",
 			"Соединяй руны. Запускай цепную реакцию.",
 			15,
 			{ Position = UDim2.fromOffset(28, 233), Size = UDim2.fromOffset(444, 28), TextColor3 = MUTED }
 		)
 		local rules = {
-			"Выбери две соседние руны",
+			"Смахни руну или выбери две рядом",
 			"Собирай линии из 3 и больше",
 			"Набери 1000 очков за 20 ходов",
 		}
 		for i, text in rules do
-			label(card, "Step" .. i, "0" .. i, 12, {
+			label(content, "Step" .. i, "0" .. i, 12, {
 				Position = UDim2.fromOffset(53, 277 + (i - 1) * 35),
 				Size = UDim2.fromOffset(29, 26),
 				TextColor3 = ACCENT,
 			})
-			label(card, "Rule" .. i, text, 15, {
+			label(content, "Rule" .. i, text, 15, {
 				Position = UDim2.fromOffset(94, 277 + (i - 1) * 35),
 				Size = UDim2.fromOffset(365, 26),
 				TextXAlignment = Enum.TextXAlignment.Left,
@@ -240,14 +360,14 @@ local function modal(self: View, name: string, mode: string): (Frame, TextButton
 		end
 	else
 		local score = label(
-			card,
+			content,
 			"FinalScore",
 			"0",
 			52,
 			{ Position = UDim2.fromOffset(30, 252), Size = UDim2.fromOffset(440, 62), Font = Enum.Font.GothamBold }
 		)
 		local note = label(
-			card,
+			content,
 			"FinalNote",
 			"",
 			15,
@@ -257,7 +377,7 @@ local function modal(self: View, name: string, mode: string): (Frame, TextButton
 		table.insert(self.resultNotes, note)
 	end
 	local action =
-		button(card, "PlayButton", if mode == "Start" then "ИГРАТЬ   →" else "ИГРАТЬ СНОВА   →")
+		button(content, "PlayButton", if mode == "Start" then "ИГРАТЬ   →" else "ИГРАТЬ СНОВА   →")
 	action.Position = UDim2.fromOffset(42, 408)
 	action.Size = UDim2.fromOffset(416, 54)
 	action.Activated:Connect(function()
@@ -266,7 +386,7 @@ local function modal(self: View, name: string, mode: string): (Frame, TextButton
 		end
 	end)
 	label(
-		card,
+		content,
 		"Footnote",
 		if mode == "Start"
 			then "8 × 8    /    6 РУН    /    БЕСКОНЕЧНЫЕ ВОЗМОЖНОСТИ"
@@ -274,12 +394,25 @@ local function modal(self: View, name: string, mode: string): (Frame, TextButton
 		10,
 		{ Position = UDim2.fromOffset(20, 480), Size = UDim2.fromOffset(460, 20), TextColor3 = MUTED }
 	)
+	self:buttonFeedback(action)
 	return screen, action
 end
 
 function UI.new(parent: PlayerGui): View
 	local self = setmetatable(
-		{ chips = {}, tweens = {}, values = {}, modalCards = {}, resultScores = {}, resultNotes = {}, generation = 0 } :: any,
+		{
+			chips = {},
+			tweens = {},
+			preview = {},
+			settling = false,
+			values = {},
+			modalCards = {},
+			resultScores = {},
+			resultNotes = {},
+			generation = 0,
+			gestureVersion = 0,
+			particles = 0,
+		} :: any,
 		UI
 	) :: View
 	self.gui = node("ScreenGui", "RuneCascadeGui", parent, {
@@ -293,6 +426,7 @@ function UI.new(parent: PlayerGui): View
 		DisplayOrder = 9,
 		ScreenInsets = Enum.ScreenInsets.None,
 	})
+	self.backgroundGui = backgroundGui
 	local backdrop = node("Frame", "Backdrop", backgroundGui, { Size = UDim2.fromScale(1, 1), BackgroundColor3 = INK })
 	node(
 		"UIGradient",
@@ -312,6 +446,19 @@ function UI.new(parent: PlayerGui): View
 		corner(ornament, 100)
 	end
 	self.root = node("Frame", "SafeRoot", self.gui, { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1 })
+	self.soundButton = button(self.root, "SoundButton", "ЗВУК: ВКЛ")
+	self.soundButton.Position = UDim2.new(1, -112, 0, 12)
+	self.soundButton.Size = UDim2.fromOffset(100, 32)
+	self.soundButton.ZIndex = 150
+	self.soundButton.BackgroundColor3 = PANEL
+	self.soundButton.TextSize = 10
+	self:buttonFeedback(self.soundButton)
+	self:setSoundEnabled(true)
+	self.soundButton.Activated:Connect(function()
+		if self.onToggleSound then
+			self:setSoundEnabled(self.onToggleSound())
+		end
+	end)
 	self.game = node(
 		"Frame",
 		"GameScreen",
@@ -347,11 +494,16 @@ function UI.new(parent: PlayerGui): View
 			TextScaled = true,
 		})
 	end
+	self.displayedScore = node("NumberValue", "DisplayedScore", self.gui, { Value = 0 })
+	self.displayedScore.Changed:Connect(function(value: number)
+		self.values[1].Text = tostring(math.round(value))
+	end)
 	self.boardPanel = node("Frame", "Board", self.game, {
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5),
 		BackgroundColor3 = Color3.fromRGB(17, 25, 44),
 	})
+	self.boardScale = node("UIScale", "CascadeScale", self.boardPanel, { Scale = 1 })
 	corner(self.boardPanel, 18)
 	stroke(self.boardPanel, Color3.fromRGB(80, 116, 155), 1.5, 0.4)
 	node("UIAspectRatioConstraint", "Square", self.boardPanel, { AspectRatio = 1 })
@@ -362,6 +514,15 @@ function UI.new(parent: PlayerGui): View
 		BackgroundTransparency = 1,
 		ClipsDescendants = true,
 	})
+	self.dragShadow = node("Frame", "DragShadow", self.well, {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Size = UDim2.fromScale(0.12, 0.12),
+		BackgroundColor3 = Color3.new(0, 0, 0),
+		BackgroundTransparency = 0.55,
+		Visible = false,
+		ZIndex = 19,
+	})
+	corner(self.dragShadow, 10)
 	for cell = 1, 64 do
 		local slot = node("Frame", "Slot" .. cell, self.well, {
 			AnchorPoint = Vector2.new(0.5, 0.5),
@@ -392,11 +553,12 @@ function UI.new(parent: PlayerGui): View
 	self.status = label(
 		self.footer,
 		"Status",
-		"Выбери руну и её соседа",
+		"Смахни руну или выбери её соседа",
 		12,
 		{ Position = UDim2.fromOffset(0, 14), Size = UDim2.new(1, 0, 0, 32), TextColor3 = MUTED }
 	)
 	self.restart = button(self.footer, "RestartButton", "НОВЫЙ РАУНД")
+	self:buttonFeedback(self.restart)
 	self.restart.BackgroundColor3 = PANEL
 	self.restart.TextColor3 = MUTED
 	self.restart.TextSize = 11
@@ -422,9 +584,18 @@ function UI.new(parent: PlayerGui): View
 	self.victoryScreen, self.victoryButton = modal(self, "VictoryScreen", "Won")
 	self.defeatScreen, self.defeatButton = modal(self, "DefeatScreen", "Lost")
 	self.root:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+		self:cancelGesture()
 		self:layout()
 	end)
+	local focusConnection = UserInputService.WindowFocusReleased:Connect(function()
+		self:cancelGesture()
+	end)
+	self.gui.Destroying:Connect(function()
+		self:cancel()
+		focusConnection:Disconnect()
+	end)
 	self:layout()
+	self:reveal(self.startScreen)
 	return self
 end
 
@@ -519,15 +690,247 @@ function UI.makeChip(self: View, cell: number, kind: number): TextButton
 		{ Rotation = 90, Color = ColorSequence.new(Color3.new(1, 1, 1), Color3.fromRGB(180, 202, 225)) }
 	)
 	node("UIScale", "Pulse", chip, { Scale = 1 })
-	chip.Activated:Connect(function()
-		if self.onCell then
+	chip.InputBegan:Connect(function(input: InputObject)
+		self:beginGesture(chip:GetAttribute("Cell") :: number, input)
+	end)
+	chip.Activated:Connect(function(input: InputObject)
+		-- Mouse/touch completion is owned by the gesture, regardless of event ordering.
+		if
+			input.UserInputType ~= Enum.UserInputType.MouseButton1
+			and input.UserInputType ~= Enum.UserInputType.Touch
+			and self.onCell
+		then
 			self.onCell(chip:GetAttribute("Cell") :: number)
 		end
 	end)
 	return chip
 end
 
+function UI.direction(cell: number, delta: Vector2, previousAxis: string?): (number?, string, number)
+	local axis = if math.abs(delta.X) == math.abs(delta.Y)
+		then previousAxis or "X"
+		elseif math.abs(delta.X) > math.abs(delta.Y) then "X"
+		else "Y"
+	local amount = if axis == "X" then delta.X else delta.Y
+	local step = if amount >= 0 then 1 else -1
+	local row, column = math.floor((cell - 1) / 8), (cell - 1) % 8
+	local nextRow = row + (if axis == "Y" then step else 0)
+	local nextColumn = column + (if axis == "X" then step else 0)
+	local neighbor = if nextRow >= 0
+			and nextRow < 8
+			and nextColumn >= 0
+			and nextColumn < 8
+		then nextRow * 8 + nextColumn + 1
+		else nil
+	return neighbor, axis, amount
+end
+
+function UI.restoreChip(self: View, cell: number, animated: boolean)
+	local chip = self.chips[cell]
+	if not chip or not chip.Parent then
+		return
+	end
+	local chosen = self.selected == cell
+	self:stopTweens(chip)
+	self:stopTweens(chip:FindFirstChild("Pulse") :: UIScale)
+	self:stopTweens(chip:FindFirstChild("Outline") :: UIStroke)
+	chip.ZIndex, chip.Rotation = 10, 0
+	chip.BackgroundTransparency, chip.TextTransparency = 0, 0
+	local outline = chip:FindFirstChild("Outline") :: UIStroke
+	outline.Color, outline.Thickness, outline.Transparency = WHITE, if chosen then 3 else 1, if chosen then 0 else 0.72
+	local scale = chip:FindFirstChild("Pulse") :: UIScale
+	if animated then
+		self:tween(chip, 0.14, { Position = position(cell) }, Enum.EasingStyle.Back)
+		self:tween(scale, 0.14, { Scale = if chosen then 1.03 else 1 })
+	else
+		chip.Position = position(cell)
+		scale.Scale = if chosen then 1.03 else 1
+	end
+end
+
+function UI.restorePreview(self: View, animated: boolean)
+	self.dragShadow.Visible = false
+	for cell in self.preview do
+		self:restoreChip(cell, animated)
+	end
+	if animated then
+		self.settling = true
+		local token, version = self.generation, self.gestureVersion
+		task.delay(0.14, function()
+			if self.generation ~= token or self.gestureVersion ~= version then
+				return
+			end
+			for cell in self.preview do
+				self:restoreChip(cell, false)
+			end
+			table.clear(self.preview)
+			self.settling = false
+		end)
+	else
+		table.clear(self.preview)
+	end
+end
+
+function UI.disconnectGesture(self: View)
+	local gesture = self.gesture
+	self.gesture = nil
+	if gesture then
+		for _, connection in gesture.connections do
+			connection:Disconnect()
+		end
+	end
+	self.gui:SetAttribute("GestureConnections", 0)
+end
+
+function UI.cancelGesture(self: View)
+	self.gestureVersion += 1
+	self:disconnectGesture()
+	self.settling = false
+	self:restorePreview(false)
+end
+
+function UI.updateGesture(self: View, point: Vector2)
+	local gesture = self.gesture
+	if not gesture then
+		return
+	end
+	gesture.delta = point - gesture.origin
+	local neighbor, axis, amount = UI.direction(gesture.cell, gesture.delta, gesture.axis)
+	gesture.axis = axis
+	gesture.crossed = gesture.crossed or math.abs(amount) >= gesture.threshold
+	for cell in self.preview do
+		if cell ~= gesture.cell and cell ~= neighbor then
+			self:restoreChip(cell, false)
+			self.preview[cell] = nil
+		end
+	end
+	local distance = math.clamp(amount / math.max(1, self.well.AbsoluteSize.X), -1 / 8, 1 / 8)
+	if not neighbor then
+		distance *= 0.22
+	end
+	local offset = if axis == "X" then UDim2.fromScale(distance, 0) else UDim2.fromScale(0, distance)
+	local chip = self.chips[gesture.cell]
+	chip.Position = position(gesture.cell) + offset
+	self.dragShadow.Position = chip.Position + UDim2.fromOffset(0, 4)
+	if neighbor then
+		self.preview[neighbor] = true
+		self.chips[neighbor].Position = position(neighbor)
+			- (if axis == "X" then UDim2.fromScale(distance * 0.2, 0) else UDim2.fromScale(0, distance * 0.2))
+	end
+end
+
+function UI.endGesture(self: View, cancelled: boolean)
+	local gesture = self.gesture
+	if not gesture then
+		return
+	end
+	local neighbor, _, amount = UI.direction(gesture.cell, gesture.delta, gesture.axis)
+	self:disconnectGesture()
+	if not cancelled and neighbor and math.abs(amount) >= gesture.threshold and self.onSwipe then
+		self.gui:SetAttribute("LastGesture", "Swipe")
+		self.onSwipe(gesture.cell, neighbor)
+		return
+	end
+	local tap = not cancelled and not gesture.crossed
+	self.gui:SetAttribute("LastGesture", if tap then "Tap" else "Cancelled")
+	self.settling = true
+	self:restorePreview(true)
+	local token, gestureVersion = self.generation, self.gestureVersion
+	task.delay(0.14, function()
+		if self.generation ~= token or self.gestureVersion ~= gestureVersion then
+			return
+		end
+		self.settling = false
+		if tap and self.onCell then
+			self.onCell(gesture.cell)
+		end
+	end)
+end
+
+function UI.beginGesture(self: View, cell: number, input: InputObject)
+	local kind = input.UserInputType
+	if kind ~= Enum.UserInputType.MouseButton1 and kind ~= Enum.UserInputType.Touch then
+		return
+	end
+	local state = self.gui:GetAttribute("State")
+	if self.gesture or self.settling or not self.game.Visible or (state ~= "Idle" and state ~= "Selected") then
+		return
+	end
+	local chip = self.chips[cell]
+	if not chip then
+		return
+	end
+	local gesture = {
+		input = input,
+		cell = cell,
+		origin = Vector2.new(input.Position.X, input.Position.Y),
+		axis = nil :: string?,
+		crossed = false,
+		delta = Vector2.zero,
+		threshold = math.max(12, self.well.AbsoluteSize.X * 0.111 * 0.24),
+		connections = {} :: { RBXScriptConnection },
+	}
+	self.gestureVersion += 1
+	self.gesture = gesture
+	self.dragShadow.Visible = true
+	self.dragShadow.Position = chip.Position + UDim2.fromOffset(0, 4)
+	self.preview[cell] = true
+	self.gui:SetAttribute("LastInputType", kind.Name)
+	self.gui:SetAttribute("GestureCell", cell)
+	self:feedback("Press")
+	chip.ZIndex = 20
+	local outline = chip:FindFirstChild("Outline") :: UIStroke
+	outline.Thickness, outline.Transparency = 3, 0
+	local scale = chip:FindFirstChild("Pulse") :: UIScale
+	self:stopTweens(scale)
+	local press = self:tween(scale, 0.04, { Scale = 0.96 })
+	press.Completed:Once(function(playback: Enum.PlaybackState)
+		if playback == Enum.PlaybackState.Completed and self.gesture == gesture and chip.Parent then
+			self:tween(scale, 0.08, { Scale = 1.08 })
+		end
+	end)
+	table.insert(
+		gesture.connections,
+		UserInputService.InputChanged:Connect(function(changed: InputObject)
+			if
+				changed == input
+				or (
+					kind == Enum.UserInputType.MouseButton1
+					and changed.UserInputType == Enum.UserInputType.MouseMovement
+				)
+			then
+				self:updateGesture(Vector2.new(changed.Position.X, changed.Position.Y))
+			end
+		end)
+	)
+	table.insert(
+		gesture.connections,
+		UserInputService.InputEnded:Connect(function(ended: InputObject)
+			if ended == input or (kind == Enum.UserInputType.MouseButton1 and ended.UserInputType == kind) then
+				self:updateGesture(Vector2.new(ended.Position.X, ended.Position.Y))
+				self:endGesture(ended.UserInputState == Enum.UserInputState.Cancel)
+			end
+		end)
+	)
+	table.insert(
+		gesture.connections,
+		input:GetPropertyChangedSignal("UserInputState"):Connect(function()
+			if input.UserInputState == Enum.UserInputState.Cancel then
+				self:endGesture(true)
+			end
+		end)
+	)
+	table.insert(
+		gesture.connections,
+		chip.Destroying:Connect(function()
+			self:cancelGesture()
+		end)
+	)
+	self.gui:SetAttribute("GestureConnections", #gesture.connections)
+end
+
 function UI.render(self: View, board: Types.Board)
+	self:cancelGesture()
 	for _, chip in self.chips do
 		chip:Destroy()
 	end
@@ -565,8 +968,14 @@ function UI.select(self: View, cell: number?)
 		outline.Thickness = 3
 		local token = self.generation
 		local pulse = self:tween(chip:FindFirstChild("Pulse") :: UIScale, 0.1, { Scale = 1.08 })
-		pulse.Completed:Once(function()
-			if self.generation == token and self.selected == cell and chip.Parent then
+		pulse.Completed:Once(function(playback: Enum.PlaybackState)
+			if
+				playback == Enum.PlaybackState.Completed
+				and self.generation == token
+				and self.selected == cell
+				and not self.gesture
+				and chip.Parent
+			then
 				self:tween(chip:FindFirstChild("Pulse") :: UIScale, 0.12, { Scale = 1.03 })
 			end
 		end)
@@ -574,7 +983,12 @@ function UI.select(self: View, cell: number?)
 end
 
 function UI.statsUpdate(self: View, score: number, moves: number, multiplier: number)
-	self.values[1].Text = tostring(score)
+	self:stopTweens(self.displayedScore)
+	if score == 0 then
+		self.displayedScore.Value = 0
+	else
+		self:tween(self.displayedScore, 0.18, { Value = score })
+	end
 	self.values[3].Text = tostring(moves)
 	self.values[4].Text = "×" .. multiplier
 	self.gui:SetAttribute("Score", score)
@@ -590,18 +1004,70 @@ function UI.rename(self: View)
 	end
 end
 
-function UI.swap(self: View, a: number, b: number)
+function UI.swap(self: View, a: number, b: number): boolean
+	local token, started = self.generation, os.clock()
 	local first, second = self.chips[a], self.chips[b]
-	self:tween(first, Config.SwapTime, { Position = position(b) })
-	self:tween(second, Config.SwapTime, { Position = position(a) }).Completed:Wait()
+	local batch = {
+		self:tween(first, Config.SwapTime, { Position = position(b) }, Enum.EasingStyle.Quint),
+		self:tween(second, Config.SwapTime, { Position = position(a) }, Enum.EasingStyle.Quint),
+	}
+	self.dragShadow.Visible = false
+	if not self:await(batch, token, started, Config.SwapTime) then
+		return false
+	end
 	self.chips[a], self.chips[b] = second, first
 	self:rename()
+	self:restorePreview(false)
+	self:restoreChip(a, false)
+	self:restoreChip(b, false)
+	return true
 end
 
-function UI.shake(self: View, a: number, b: number)
-	for _, angle in { -7, 7, 0 } do
-		self:tween(self.chips[a], Config.ShakeTime / 3, { Rotation = angle })
-		self:tween(self.chips[b], Config.ShakeTime / 3, { Rotation = angle }).Completed:Wait()
+function UI.shake(self: View, a: number, b: number): boolean
+	local token = self.generation
+	for _, cell in { a, b } do
+		local outline = self.chips[cell]:FindFirstChild("Outline") :: UIStroke
+		outline.Color, outline.Transparency, outline.Thickness = Color3.fromRGB(218, 104, 124), 0.15, 3
+	end
+	for _, angle in { -6, 5, 0 } do
+		local started = os.clock()
+		local batch = {
+			self:tween(self.chips[a], Config.ShakeTime / 3, { Rotation = angle }),
+			self:tween(self.chips[b], Config.ShakeTime / 3, { Rotation = angle }),
+		}
+		if not self:await(batch, token, started, Config.ShakeTime / 3) then
+			return false
+		end
+	end
+	return true
+end
+
+function UI.scatter(self: View, cell: number, color: Color3)
+	local token = self.generation
+	for side = -1, 1, 2 do
+		if self.particles >= Config.ParticleLimit then
+			break
+		end
+		self.particles += 1
+		local particle = node("Frame", "Spark", self.fx, {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = position(cell),
+			Size = UDim2.fromOffset(5, 5),
+			Rotation = 45,
+			BackgroundColor3 = color,
+		})
+		self:tween(particle, 0.4, {
+			Position = particle.Position + UDim2.fromOffset(side * (12 + cell % 17), -14 - cell % 21),
+			Rotation = 135,
+			BackgroundTransparency = 1,
+			Size = UDim2.fromOffset(1, 1),
+		}).Completed
+			:Once(function()
+				particle:Destroy()
+				if token == self.generation then
+					self.particles -= 1
+				end
+			end)
 	end
 end
 
@@ -630,79 +1096,139 @@ function UI.clear(self: View, wave: Types.Wave)
 		end
 	end
 	if wave.multiplier >= 2 then
+		self:feedback("Cascade", wave.multiplier)
+		local token = self.generation
+		self:stopTweens(self.boardScale)
+		self.boardScale.Scale = 1
+		self:tween(self.boardScale, 0.07, { Scale = 1 + math.min(0.025, (wave.multiplier - 1) * 0.008) }).Completed
+			:Once(function(playback: Enum.PlaybackState)
+				if playback == Enum.PlaybackState.Completed and self.generation == token then
+					self:tween(self.boardScale, 0.13, { Scale = 1 })
+				end
+			end)
 		self.combo.Text = "КОМБО ×" .. wave.multiplier
 		self.combo.TextTransparency = 0
 		self:tween(self.combo, 0.8, { TextTransparency = 1 })
+	else
+		self:feedback(if long then "MatchLong" else "Match3")
 	end
 	if long then
 		self.flash.BackgroundTransparency = 0.92
 		self:tween(self.flash, 0.25, { BackgroundTransparency = 1 })
 	end
-	local lastTween: Tween? = nil
-	for _, cell in wave.cells do
-		local chip = self.chips[cell]
-		self:tween(chip:FindFirstChild("Pulse") :: UIScale, Config.ClearTime, { Scale = 1.18 })
-		self:tween(chip:FindFirstChild("Outline") :: UIStroke, Config.ClearTime, { Transparency = 1 })
-		lastTween = self:tween(chip, Config.ClearTime, { BackgroundTransparency = 1, TextTransparency = 1 })
-	end
-	if lastTween then
-		lastTween.Completed:Wait()
+	local token = self.generation
+	for _, phase in
+		{
+			{ time = Config.AnticipationTime, scale = 1.04, fade = false },
+			{ time = Config.GrowTime, scale = 1.18, fade = false },
+			{ time = Config.ClearTime - Config.AnticipationTime - Config.GrowTime, scale = 0.12, fade = true },
+		}
+	do
+		local started = os.clock()
+		local batch: { Tween } = {}
+		for _, cell in wave.cells do
+			local chip = self.chips[cell]
+			table.insert(
+				batch,
+				self:tween(chip:FindFirstChild("Pulse") :: UIScale, phase.time, { Scale = phase.scale })
+			)
+			if phase.fade then
+				self:scatter(cell, chip.BackgroundColor3)
+				table.insert(
+					batch,
+					self:tween(chip:FindFirstChild("Outline") :: UIStroke, phase.time, { Transparency = 1 })
+				)
+				table.insert(batch, self:tween(chip, phase.time, { BackgroundTransparency = 1, TextTransparency = 1 }))
+			end
+		end
+		if not self:await(batch, token, started, phase.time) then
+			return false
+		end
 	end
 	for _, cell in wave.cells do
 		self.chips[cell]:Destroy()
 		self.chips[cell] = nil
 	end
+	return true
 end
 
-function UI.fall(self: View, movements: { Types.Movement })
+function UI.dropTiming(from: number, to: number, budget: number): (number, number)
+	local distance = math.clamp(math.abs(to - from) / 8, 1, 9)
+	local delayTime = ((to - 1) % 8) / 7 * Config.StaggerTime
+	return (budget - Config.StaggerTime) * (0.55 + 0.45 * math.sqrt(distance / 9)), delayTime
+end
+
+function UI.fall(self: View, movements: { Types.Movement }): boolean
+	local token, started = self.generation, os.clock()
 	local old = table.clone(self.chips)
 	for _, movement in movements do
 		self.chips[movement.from] = nil
 	end
-	local lastTween: Tween? = nil
+	local batch: { Tween } = {}
 	for _, movement in movements do
 		local chip = old[movement.from]
 		self.chips[movement.to] = chip
-		lastTween = self:tween(chip, Config.FallTime, { Position = position(movement.to) }, Enum.EasingStyle.Quad)
+		local duration, delayTime = UI.dropTiming(movement.from, movement.to, Config.FallTime)
+		table.insert(
+			batch,
+			self:tween(chip, duration, { Position = position(movement.to) }, Enum.EasingStyle.Back, delayTime)
+		)
 	end
-	if lastTween then
-		lastTween.Completed:Wait()
-	else
-		task.wait(Config.FallTime)
+	if not self:await(batch, token, started, Config.FallTime) then
+		return false
 	end
 	self:rename()
+	return true
 end
 
-function UI.refill(self: View, spawns: { Types.Movement })
-	local lastTween: Tween? = nil
+function UI.refill(self: View, spawns: { Types.Movement }): boolean
+	local token, started = self.generation, os.clock()
+	local batch: { Tween } = {}
 	for _, spawn in spawns do
 		local chip = self:makeChip(spawn.to, spawn.kind)
 		chip.Position = position(spawn.from)
 		self.chips[spawn.to] = chip
-		lastTween = self:tween(chip, Config.RefillTime, { Position = position(spawn.to) }, Enum.EasingStyle.Bounce)
+		local duration, delayTime = UI.dropTiming(spawn.from, spawn.to, Config.RefillTime)
+		table.insert(
+			batch,
+			self:tween(chip, duration, { Position = position(spawn.to) }, Enum.EasingStyle.Back, delayTime)
+		)
 	end
-	if lastTween then
-		lastTween.Completed:Wait()
+	local completed = self:await(batch, token, started, Config.RefillTime)
+	if completed then
+		self:feedback("Landing")
 	end
+	return completed
 end
 
-function UI.shuffle(self: View, board: Types.Board)
+function UI.shuffle(self: View, board: Types.Board): boolean
+	self:feedback("Shuffle")
 	self.status.Text = "Новых ходов нет — перемешиваем руны"
-	local lastTween: Tween? = nil
-	for _, chip in self.chips do
-		lastTween = self:tween(chip, Config.ShuffleTime / 2, { BackgroundTransparency = 1, TextTransparency = 1 })
+	local token = self.generation
+	for _, transparency in { 1, 0 } do
+		local started = os.clock()
+		local batch: { Tween } = {}
+		if transparency == 0 then
+			self:render(board)
+			for _, chip in self.chips do
+				chip.BackgroundTransparency, chip.TextTransparency = 1, 1
+			end
+		end
+		for _, chip in self.chips do
+			table.insert(
+				batch,
+				self:tween(
+					chip,
+					Config.ShuffleTime / 2,
+					{ BackgroundTransparency = transparency, TextTransparency = transparency }
+				)
+			)
+		end
+		if not self:await(batch, token, started, Config.ShuffleTime / 2) then
+			return false
+		end
 	end
-	if lastTween then
-		lastTween.Completed:Wait()
-	end
-	self:render(board)
-	for _, chip in self.chips do
-		chip.BackgroundTransparency, chip.TextTransparency = 1, 1
-		lastTween = self:tween(chip, Config.ShuffleTime / 2, { BackgroundTransparency = 0, TextTransparency = 0 })
-	end
-	if lastTween then
-		lastTween.Completed:Wait()
-	end
+	return true
 end
 
 function UI.showGame(self: View)
@@ -726,6 +1252,7 @@ function UI.finish(self: View, snapshot: Types.Snapshot)
 				Config.Goal - snapshot.score
 			) .. " очков."
 	end
+	self:reveal(if won then self.victoryScreen else self.defeatScreen)
 	self.gui:SetAttribute("Screen", if won then "Victory" else "Defeat")
 end
 
